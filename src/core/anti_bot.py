@@ -7,7 +7,18 @@ import random
 import asyncio
 from typing import Optional, Dict, Any, List
 from playwright.async_api import Browser, BrowserContext, Page
-from playwright_stealth import stealth_async
+
+# Try different stealth imports with fallback
+try:
+    from playwright_stealth import stealth_async
+except ImportError:
+    try:
+        from playwright_stealth.stealth import stealth_async
+    except ImportError:
+        async def stealth_async(page):
+            # Fallback function if playwright_stealth is not installed
+            pass
+
 from fake_useragent import UserAgent
 
 from src.config import settings
@@ -24,108 +35,156 @@ class AntiBotManager:
         self.proxy_pool = self._build_proxy_pool()
         
     def _build_proxy_pool(self) -> List[Dict[str, str]]:
-        """Build proxy configuration for Oxylabs or other providers."""
+        """
+        Build proxy configuration for Oxylabs or other providers.
+        Returns empty list if proxy is not configured.
+        """
         if not settings.use_proxy or not settings.oxylabs_user:
             return []
             
-        # Oxylabs residential proxy configuration
         return [{
-            "server": "http://pr.oxylabs.io:7777",
+            "server": "http://pr.oxylabs.io:7777 ",
             "username": settings.oxylabs_user,
             "password": settings.oxylabs_pass,
         }]
     
     def get_random_viewport(self) -> Dict[str, int]:
-        """Randomize viewport to mimic different devices."""
+        """
+        Randomize viewport to mimic different devices.
+        Common desktop resolutions to appear as normal user.
+        """
         viewports = [
-            {"width": 1920, "height": 1080},  # Desktop Full HD
-            {"width": 1366, "height": 768},   # Laptop
-            {"width": 1440, "height": 900},   # MacBook
-            {"width": 1536, "height": 864},   # Windows common
-            {"width": 1280, "height": 720},   # Small laptop
+            {"width": 1920, "height": 1080},
+            {"width": 1366, "height": 768},
+            {"width": 1440, "height": 900},
+            {"width": 1536, "height": 864},
+            {"width": 1280, "height": 720},
         ]
         return random.choice(viewports)
     
     def get_random_user_agent(self) -> str:
-        """Get random realistic user agent."""
-        try:
-            return self.ua.random
-        except Exception:
-            # Fallback if fake-useragent fails
-            return (
-                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-                "AppleWebKit/537.36 (KHTML, like Gecko) "
-                "Chrome/120.0.0.0 Safari/537.36"
-            )
+        """
+        Get random realistic user agent.
+        Uses common Chrome on Windows patterns (most common real user setup).
+        """
+        user_agents = [
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/119.0.0.0 Safari/537.36",
+            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:120.0) Gecko/20100101 Firefox/120.0",
+        ]
+        return random.choice(user_agents)
     
     async def create_stealth_context(self, browser: Browser) -> BrowserContext:
         """
-        Create a browser context with stealth configurations.
-        This makes Playwright look like a real Chrome browser.
+        Create a browser context with advanced stealth configurations.
+        This includes viewport, user agent, geolocation, and JavaScript overrides.
         """
         viewport = self.get_random_viewport()
         user_agent = self.get_random_user_agent()
         
-        # Base context options
+        # Configure browser context with stealth options
         context_options = {
             "viewport": viewport,
             "user_agent": user_agent,
             "locale": "en-US",
-            "timezone_id": "America/Los_Angeles",
-            "geolocation": {"latitude": 34.0522, "longitude": -118.2437},  # LA default
+            "timezone_id": "America/Chicago",  # Central time for Oklahoma
+            "geolocation": {"latitude": 35.2226, "longitude": -97.4395},  # Norman, OK coordinates
             "permissions": ["geolocation"],
             "color_scheme": "light",
             "java_script_enabled": True,
+            "has_touch": False,
+            "is_mobile": False,
+            "device_scale_factor": 1,
         }
         
-        # Add proxy if configured
+        # Add proxy configuration if available
         if self.proxy_pool:
             proxy = random.choice(self.proxy_pool)
             context_options["proxy"] = proxy
-            print(f"🌐 Using proxy: {proxy['server']}")
+            print(f"Using proxy: {proxy['server']}")
             
-        # Create context
+        # Create the browser context
         context = await browser.new_context(**context_options)
         
-        # Inject stealth scripts to hide automation indicators
+        # Inject JavaScript to hide automation signatures
         await context.add_init_script("""
-            // Hide webdriver property
+            // Hide webdriver property that indicates automation
             Object.defineProperty(navigator, 'webdriver', {
                 get: () => undefined
             });
             
-            // Fake plugins
+            // Fake browser plugins to appear as real browser
             Object.defineProperty(navigator, 'plugins', {
-                get: () => [1, 2, 3, 4, 5]
+                get: () => [
+                    {name: 'Chrome PDF Plugin', filename: 'internal-pdf-viewer'},
+                    {name: 'Chrome PDF Viewer', filename: 'mhjfbmdgcfjbbpaeojofohoefgiehjai'},
+                    {name: 'Native Client', filename: 'internal-nacl-plugin'}
+                ]
             });
             
-            // Fake mimeTypes
+            // Fake MIME types that real browsers have
             Object.defineProperty(navigator, 'mimeTypes', {
-                get: () => [{type: 'application/pdf'}, {type: 'text/plain'}]
+                get: () => [
+                    {type: 'application/pdf', suffixes: 'pdf', description: 'Portable Document Format'},
+                    {type: 'application/x-google-chrome-pdf', suffixes: 'pdf', description: 'Portable Document Format'}
+                ]
             });
             
-            // Add chrome runtime
-            window.chrome = { runtime: {} };
+            // Set realistic language preferences
+            Object.defineProperty(navigator, 'languages', {
+                get: () => ['en-US', 'en']
+            });
             
-            // Override permissions query
+            // Add Chrome runtime properties expected by websites
+            window.chrome = {
+                runtime: {
+                    OnInstalledReason: {CHROME_UPDATE: "chrome_update", INSTALL: "install", SHARED_MODULE_UPDATE: "shared_module_update", UPDATE: "update"},
+                    OnRestartRequiredReason: {APP_UPDATE: "app_update", OS_UPDATE: "os_update", PERIODIC: "periodic"},
+                    PlatformArch: {ARM: "arm", ARM64: "arm64", MIPS: "mips", MIPS64: "mips64", MIPS64EL: "mips64el", MIPSEL: "mipsel", X86_32: "x86-32", X86_64: "x86-64"},
+                    PlatformNaclArch: {ARM: "arm", MIPS: "mips", MIPS64: "mips64", MIPS64EL: "mips64el", MIPSEL: "mipsel", MIPSEL64: "mipsel64", X86_32: "x86-32", X86_64: "x86-64"},
+                    PlatformOs: {ANDROID: "android", CROS: "cros", LINUX: "linux", MAC: "mac", OPENBSD: "openbsd", WIN: "win"},
+                    RequestUpdateCheckStatus: {NO_UPDATE: "no_update", THROTTLED: "throttled", UPDATE_AVAILABLE: "update_available"}
+                }
+            };
+            
+            // Override permissions API to prevent detection
             const originalQuery = window.navigator.permissions.query;
             window.navigator.permissions.query = (parameters) => (
                 parameters.name === 'notifications' ?
                     Promise.resolve({ state: Notification.permission }) :
                     originalQuery(parameters)
             );
+            
+            // Remove webdriver property from prototype
+            delete navigator.__proto__.webdriver;
+            
+            // Add notification support if missing
+            if (!('Notification' in window)) {
+                window.Notification = {
+                    permission: 'default',
+                    requestPermission: () => Promise.resolve('default')
+                };
+            }
         """)
         
         return context
     
     async def apply_stealth_to_page(self, page: Page):
-        """Apply additional stealth techniques to page."""
-        await stealth_async(page)
+        """
+        Apply additional stealth techniques to individual page.
+        Includes HTTP headers and playwright_stealth integration.
+        """
+        try:
+            await stealth_async(page)
+        except Exception:
+            # Continue if stealth_async fails
+            pass
         
-        # Set realistic headers
+        # Set realistic HTTP headers
         await page.set_extra_http_headers({
-            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
-            "Accept-Language": "en-US,en;q=0.5",
+            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8",
+            "Accept-Language": "en-US,en;q=0.9",
             "Accept-Encoding": "gzip, deflate, br",
             "DNT": "1",
             "Connection": "keep-alive",
@@ -137,45 +196,55 @@ class AntiBotManager:
             "Cache-Control": "max-age=0",
         })
     
-    async def human_like_delay(self, min_ms: int = 500, max_ms: int = 2000):
-        """Random delay to mimic human thinking/reading time."""
+    async def human_like_delay(self, min_ms: int = 1000, max_ms: int = 3000):
+        """
+        Random delay to mimic human thinking and reading time.
+        Converts milliseconds to seconds for asyncio.sleep.
+        """
         delay = random.randint(min_ms, max_ms)
         await asyncio.sleep(delay / 1000)
     
     async def simulate_human_interaction(self, page: Page):
         """
-        Simulate realistic mouse movements and scrolling.
-        This is critical for avoiding bot detection.
+        Simulate realistic mouse movements and scrolling patterns.
+        Moves mouse randomly and scrolls like a human would.
         """
         try:
-            # Random mouse movements
-            for _ in range(random.randint(2, 5)):
+            # Perform random mouse movements across the page
+            for _ in range(random.randint(3, 6)):
                 x = random.randint(100, 800)
                 y = random.randint(100, 600)
-                await page.mouse.move(x, y, steps=random.randint(5, 15))
-                await self.human_like_delay(200, 800)
+                await page.mouse.move(x, y, steps=random.randint(10, 20))
+                await self.human_like_delay(200, 600)
             
-            # Random scroll down
+            # Scroll down a random amount
             scroll_amount = random.randint(300, 800)
             await page.mouse.wheel(0, scroll_amount)
-            await self.human_like_delay(500, 1500)
+            await self.human_like_delay(800, 1500)
             
-            # Sometimes scroll back up a bit (human behavior)
-            if random.random() > 0.5:
-                await page.mouse.wheel(0, -random.randint(100, 300))
-                await self.human_like_delay(300, 800)
+            # Occasionally scroll back up slightly (common user behavior)
+            if random.random() > 0.3:
+                await page.mouse.wheel(0, -random.randint(100, 400))
+                await self.human_like_delay(500, 1000)
                 
         except Exception:
-            pass  # Non-critical, continue if fails
+            # Silently continue if simulation fails
+            pass
     
     async def random_click_delay(self):
-        """Delay before clicking (simulating decision time)."""
-        await self.human_like_delay(300, 800)
+        """
+        Random delay before clicking an element.
+        Simulates human reaction time.
+        """
+        await self.human_like_delay(400, 1000)
     
     async def type_like_human(self, element, text: str):
-        """Type text with variable speed like a human."""
+        """
+        Type text with variable speed to mimic human typing.
+        Occasionally pauses between characters.
+        """
         for char in text:
             await element.type(char, delay=random.randint(50, 150))
-            # Occasional pause (thinking)
-            if random.random() > 0.9:
+            # Random chance to pause mid-typing (like human thinking)
+            if random.random() > 0.85:
                 await asyncio.sleep(random.uniform(0.1, 0.3))

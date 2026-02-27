@@ -1,0 +1,31 @@
+# Web Scraping
+playwright>=1.40.0
+playwright-stealth>=1.0.0
+
+# Database
+supabase>=2.0.0
+postgrest>=0.13.0
+
+# Cache & Queue
+redis>=5.0.0
+upstash-redis>=1.0.0
+
+# Data Validation & Settings
+pydantic>=2.0.0
+pydantic-settings>=2.0.0
+
+# CLI & Utilities
+click>=8.0.0
+python-dotenv>=1.0.0
+tenacity>=8.0.0
+fake-useragent>=1.4.0
+
+# Async Support
+asyncio>=3.4.3
+aiohttp>=3.9.0
+
+# HTTP Client (fallback)
+httpx>=0.25.0
+
+# Type Hints
+typing-extensions>=4.8.0

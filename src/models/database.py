@@ -1,5 +1,6 @@
 """
 Supabase database operations with upsert logic and data integrity.
+Handles all CRUD operations for retailers, products, prices, and search runs.
 """
 
 from typing import Optional, List, Dict, Any
@@ -16,36 +17,38 @@ class DatabaseManager:
     Manages all database operations for the scraper.
     
     Features:
-    - Get or create retailers
-    - Upsert products (no duplicates)
-    - Insert price history
-    - Track search runs
+    - Get or create retailers (prevents duplicate retailers)
+    - Upsert products (update existing or insert new)
+    - Insert price history for time-series tracking
+    - Track search runs for audit and monitoring
     """
     
     def __init__(self):
+        """Initialize Supabase client with credentials from settings."""
         self.client: Client = create_client(settings.supabase_url, settings.supabase_key)
     
-    # ==========================================
-    # RETAILER OPERATIONS
-    # ==========================================
+    # Retailer Operations
     
     async def get_or_create_retailer(self, name: str) -> uuid.UUID:
         """
-        Get retailer ID by name, or create if doesn't exist.
+        Get retailer ID by name, or create if it does not exist.
+        
+        This ensures each retailer is only stored once in the database.
+        Used at the start of each scraping session.
         
         Args:
-            name: Retailer name ('walmart' or 'ralphs')
+            name: Retailer name (e.g., 'walmart', 'ralphs')
             
         Returns:
-            UUID of retailer
+            UUID of the retailer record
         """
-        # Try to get existing
+        # Check if retailer already exists
         result = self.client.table('retailers').select('id').eq('name', name).execute()
         
         if result.data and len(result.data) > 0:
             return uuid.UUID(result.data[0]['id'])
         
-        # Create new retailer
+        # Create new retailer record
         insert_data = {
             'name': name,
             'display_name': name.title(),
@@ -57,24 +60,30 @@ class DatabaseManager:
         return uuid.UUID(result.data[0]['id'])
     
     async def get_retailer_by_name(self, name: str) -> Optional[Dict]:
-        """Get retailer record by name."""
+        """Get complete retailer record by name."""
         result = self.client.table('retailers').select('*').eq('name', name).execute()
         
         if result.data and len(result.data) > 0:
             return result.data[0]
         return None
     
-    # ==========================================
-    # SEARCH RUN OPERATIONS
-    # ==========================================
+    # Search Run Operations
     
     async def create_search_run(self, query: str, retailer_id: uuid.UUID, 
                                 zip_code: str) -> uuid.UUID:
         """
         Initialize a new search run for audit tracking.
         
+        Tracks when scraping started, what was searched, and how many results.
+        Useful for debugging and performance monitoring.
+        
+        Args:
+            query: The search term (e.g., 'milk')
+            retailer_id: UUID of the retailer being scraped
+            zip_code: Location ZIP code for pricing context
+            
         Returns:
-            UUID of search run record
+            UUID of the search run record
         """
         normalized_query = query.lower().strip()
         
@@ -93,7 +102,12 @@ class DatabaseManager:
     async def complete_search_run(self, search_run_id: uuid.UUID, 
                                   count: int = 0, 
                                   error: Optional[str] = None):
-        """Mark search run as completed or failed."""
+        """
+        Mark search run as completed or failed.
+        
+        Updates the search run with final count and timing.
+        If error occurred, stores error message and marks as failed.
+        """
         update_data = {
             'status': 'completed' if not error else 'failed',
             'results_count': count,
@@ -105,32 +119,34 @@ class DatabaseManager:
         
         self.client.table('search_runs').update(update_data).eq('id', str(search_run_id)).execute()
     
-    # ==========================================
-    # PRODUCT OPERATIONS (UPSERT LOGIC)
-    # ==========================================
+    # Product Operations (Upsert Logic)
     
     async def upsert_product(self, product: ScrapedProduct, 
                             retailer_id: uuid.UUID) -> uuid.UUID:
         """
-        Upsert product - update if exists, insert if new.
+        Upsert product: update if exists, insert if new.
         
-        Uniqueness determined by: retailer_id + product_url
+        Deduplication is based on the combination of retailer_id and product_url.
+        This ensures same product from same retailer is not duplicated.
+        
+        If product exists, updates fields like price, image, etc.
+        If new, inserts with first_seen_at timestamp.
         
         Args:
-            product: Scraped product data
-            retailer_id: UUID of retailer
+            product: Scraped product data from website
+            retailer_id: UUID of the retailer
             
         Returns:
-            UUID of product record
+            UUID of the product record (existing or new)
         """
         product_url = str(product.product_url)
         
-        # Check if product exists
+        # Check if product already exists for this retailer
         existing = self.client.table('products').select('id').eq(
             'retailer_id', str(retailer_id)
         ).eq('product_url', product_url).execute()
         
-        # Prepare data
+        # Prepare product data for storage
         product_data = {
             'retailer_id': str(retailer_id),
             'name': product.product_name,
@@ -145,19 +161,19 @@ class DatabaseManager:
         }
         
         if existing.data and len(existing.data) > 0:
-            # Update existing
+            # Update existing product
             product_id = existing.data[0]['id']
             self.client.table('products').update(product_data).eq('id', product_id).execute()
             return uuid.UUID(product_id)
         else:
-            # Insert new
+            # Insert new product
             product_data['first_seen_at'] = datetime.utcnow().isoformat()
             result = self.client.table('products').insert(product_data).execute()
             return uuid.UUID(result.data[0]['id'])
     
     async def get_product_by_url(self, retailer_id: uuid.UUID, 
                                   product_url: str) -> Optional[Dict]:
-        """Get product by URL."""
+        """Get product by URL for deduplication checks."""
         result = self.client.table('products').select('*').eq(
             'retailer_id', str(retailer_id)
         ).eq('product_url', product_url).execute()
@@ -166,18 +182,23 @@ class DatabaseManager:
             return result.data[0]
         return None
     
-    # ==========================================
-    # PRICE OPERATIONS
-    # ==========================================
+    # Price Operations
     
     async def insert_price(self, product_id: uuid.UUID, 
                           product: ScrapedProduct,
                           search_run_id: uuid.UUID,
                           price_scope: str = "localized"):
         """
-        Insert price record (time-series data).
+        Insert new price record.
         
-        We never update prices, always insert new records for history.
+        Prices are never updated, only inserted.
+        This creates a time-series history of price changes.
+        
+        Args:
+            product_id: UUID of the product
+            product: Scraped product containing price data
+            search_run_id: UUID of the search run for audit trail
+            price_scope: Whether price is localized to ZIP or not
         """
         price_data = {
             'product_id': str(product_id),
@@ -201,12 +222,10 @@ class DatabaseManager:
             return result.data[0]
         return None
     
-    # ==========================================
-    # QUERY OPERATIONS
-    # ==========================================
+    # Query Operations
     
     async def get_products_by_search_run(self, search_run_id: uuid.UUID) -> List[Dict]:
-        """Get all products with prices for a search run."""
+        """Get all products with prices for a specific search run."""
         result = self.client.table('prices').select(
             '*, products(*)'
         ).eq('search_run_id', str(search_run_id)).execute()
@@ -215,7 +234,11 @@ class DatabaseManager:
     
     async def get_recent_searches(self, retailer: Optional[str] = None, 
                                   limit: int = 10) -> List[Dict]:
-        """Get recent search runs for monitoring."""
+        """
+        Get recent search runs for monitoring dashboard.
+        
+        Can filter by specific retailer or get all recent searches.
+        """
         query = self.client.table('search_runs').select('*').order(
             'started_at', desc=True
         ).limit(limit)
